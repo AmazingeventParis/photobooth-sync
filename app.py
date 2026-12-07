@@ -304,6 +304,16 @@ def run_import(job_id):
             page_token = res.get("nextPageToken")
             if not page_token:
                 break
+        # Fichiers supprimes a la main dans l'admin : on ne les reimporte pas
+        try:
+            excluded = _excluded_ids(event_code)
+        except Exception as e:
+            j["status"] = "failed"
+            j["errors"].append(f"FATAL exclusions: {e}")
+            return
+        if excluded:
+            files = [f for f in files if f["id"] not in excluded]
+            j["excluded"] = len(excluded)
         j["total"] = len(files)
 
         # 2) Recuperer ce qui est deja importe + savoir si thumbnail manquant
@@ -555,6 +565,22 @@ def _generate_video_thumb(video_bytes: bytes, event_code: str, drive_id: str, s3
     return f"https://{S3_PUBLIC_HOST}/{thumb_key}"
 
 
+def _excluded_ids(event_code=None):
+    """Ids Drive des fichiers photobooth supprimes a la main dans l'admin
+    (table appshoot_pb_excluded, 07/12/2026). Ni reimportes, ni comptes.
+    Sans event_code : dict {event_code: set(ids)} pour tous les events."""
+    params = {"select": "event_code,drive_id", "limit": "100000"}
+    if event_code:
+        params["event_code"] = f"eq.{event_code}"
+    r = requests.get(f"{SUPABASE_URL}/rest/v1/appshoot_pb_excluded",
+                     params=params, headers=_supa_headers(), timeout=30)
+    r.raise_for_status()
+    out = {}
+    for row in r.json():
+        out.setdefault(row["event_code"], set()).add(row["drive_id"])
+    return out.get(event_code, set()) if event_code else out
+
+
 def _supa_headers():
     return {
         "apikey":        SUPABASE_KEY,
@@ -581,7 +607,7 @@ SCAN_STATS = {
 SCAN_LOCK = threading.Lock()
 
 
-def _count_drive_files(folder_id, drive=None):
+def _count_drive_files(folder_id, drive=None, exclude=None):
     """Compte les fichiers media (image/video) dans un dossier Drive.
     drive : client Drive a reutiliser (frais de preference). Si None, fallback cache."""
     d = drive or drive_client()
@@ -598,7 +624,7 @@ def _count_drive_files(folder_id, drive=None):
         ).execute()
         for f in res.get("files", []):
             m = f.get("mimeType", "")
-            if m.startswith("image/") or m.startswith("video/"):
+            if (m.startswith("image/") or m.startswith("video/")) and not (exclude and f.get("id") in exclude):
                 count += 1
         page_token = res.get("nextPageToken")
         if not page_token:
@@ -661,6 +687,7 @@ def scan_drive_for_all_events():
     # le scan tourne dans un thread unique.
     scan_drive = _build_drive_fresh()
     try:
+        excluded_all = _excluded_ids()   # fichiers supprimes dans l'admin : pas comptes
         r = requests.get(
             f"{SUPABASE_URL}/rest/v1/appshoot_events",
             params={
@@ -688,7 +715,8 @@ def scan_drive_for_all_events():
                 if folder is None:
                     new_count = 0
                 else:
-                    new_count = _count_drive_files(folder["id"], drive=scan_drive)
+                    new_count = _count_drive_files(folder["id"], drive=scan_drive,
+                                                   exclude=excluded_all.get(event_code))
             except Exception as ex:
                 stats["errors"].append(f"{num_id}: scan {str(ex)[:120]}")
                 continue
@@ -901,6 +929,40 @@ def wipe_event_photobooth():
             for err in resp.get("Errors", []) or []:
                 errors.append(err)
         return jsonify({"ok": True, "event_code": event_code, "prefix": prefix, "deleted": deleted, "errors": errors})
+    except Exception as ex:
+        return jsonify({"ok": False, "error": str(ex), "deleted": deleted}), 500
+
+
+@app.route("/api/delete_pb_files", methods=["POST"])
+def delete_pb_files():
+    """Supprime de S3 les fichiers photobooth de quelques ids Drive (fichier + miniature).
+    Body : {event_code, drive_ids: [...], pwd}. Appele par adm_api.php (delete_photo),
+    qui enregistre aussi l'id dans appshoot_pb_excluded pour bloquer le reimport."""
+    if not auth_ok():
+        return jsonify({"error": "unauthorized"}), 401
+    data = request.get_json(silent=True) or {}
+    event_code = str(data.get("event_code") or "").strip()
+    ids = data.get("drive_ids") or []
+    if not re.fullmatch(r"[0-9]{4,10}", event_code):
+        return jsonify({"error": "bad event_code"}), 400
+    if not isinstance(ids, list) or not ids or len(ids) > 500 or             not all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9_-]{10,100}", i) for i in ids):
+        return jsonify({"error": "bad drive_ids"}), 400
+    s3 = _build_s3_fresh()
+    deleted, errors = 0, []
+    try:
+        for did in ids:
+            prefix = f"Myshootnbox/{event_code}/photobooth/{did}"
+            keys = []
+            for page in s3.get_paginator("list_objects_v2").paginate(Bucket=S3_BUCKET, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    rest = obj["Key"][len(prefix):]
+                    if rest.startswith(".") or rest.startswith("_thumb"):
+                        keys.append({"Key": obj["Key"]})
+            if keys:
+                resp = s3.delete_objects(Bucket=S3_BUCKET, Delete={"Objects": keys, "Quiet": True})
+                deleted += len(keys)
+                errors.extend(resp.get("Errors", []) or [])
+        return jsonify({"ok": not errors, "deleted": deleted, "errors": errors})
     except Exception as ex:
         return jsonify({"ok": False, "error": str(ex), "deleted": deleted}), 500
 
